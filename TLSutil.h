@@ -30,9 +30,71 @@
 class TLSsession
 {
     SSL* ssl = nullptr;
+    // Records this session has read (each counted at its header, whatever it turns out to hold: data, nothing, or a
+    // handshake message) and KeyUpdate messages among them. OpenSSL's message callback counts them (countRead).
+    uint64_t recordsRead = 0;
+    uint64_t keyUpdatesRead = 0;
+    // Socket reads (recv calls) the SSL_read under way may still make, or -1 for no limit (the handshake). Past them
+    // the read BIO's callback answers as a socket with nothing more to read (limitReads), so the SSL_read stops where
+    // it is and the next turn goes on from there: one SSL_read went through as many records as the socket held of
+    // the ones that give the reader nothing (up to 32 empty ones before each other record, and up to 32 KeyUpdates),
+    // about a millisecond of the receive thread (review gateway-4-3, H1).
+    int socketReadsLeft = -1;
 
     static SSL_CTX* ctx;
     static bool inited;
+    // The oldest TLS version the context accepts (setMinimumVersion): TLS 1.2 unless the owner asks for another.
+    static int minimumVersion;
+
+    // A record is two socket reads (its header, then the rest), and one more finds the socket empty: four records'
+    // worth for one SSL_read, where an honest peer's SSL_read takes one record.
+    static constexpr int kSocketReadsPerReceive = 8;
+
+    static long limitReads(BIO* b, int oper, const char* argp, size_t len, int argi, long argl, int ret,
+                           size_t* processed)
+    {
+        (void)argp;
+        (void)len;
+        (void)argi;
+        (void)argl;
+        (void)processed;
+        if (oper != BIO_CB_READ)
+            return ret;
+        TLSsession* session = reinterpret_cast<TLSsession*>(BIO_get_callback_arg(b));
+        if (session == nullptr || session->socketReadsLeft < 0)
+            return ret;
+        if (session->socketReadsLeft == 0)
+        {
+            BIO_set_retry_read(b);
+            return -1;
+        }
+        session->socketReadsLeft -= 1;
+        return ret;
+    }
+
+    // Where the callbacks count: this session, wherever it has moved to.
+    void pointCallbacksHere()
+    {
+        if (!ssl)
+            return;
+        SSL_set_msg_callback_arg(ssl, this);
+        if (BIO* rbio = SSL_get_rbio(ssl))
+            BIO_set_callback_arg(rbio, reinterpret_cast<char*>(this));
+    }
+
+    static void countRead(int writing, int version, int contentType, const void* buf, size_t len, SSL* s, void* arg)
+    {
+        (void)version;
+        (void)s;
+        if (writing != 0 || arg == nullptr)
+            return;
+        TLSsession* session = static_cast<TLSsession*>(arg);
+        if (contentType == SSL3_RT_HEADER)
+            session->recordsRead += 1;
+        else if (contentType == SSL3_RT_HANDSHAKE && len > 0 &&
+                 static_cast<const unsigned char*>(buf)[0] == SSL3_MT_KEY_UPDATE)
+            session->keyUpdatesRead += 1;
+    }
 public:
     static void init(const std::string& certificate, const std::string& privateKey)
     {
@@ -50,7 +112,11 @@ public:
                 ERR_print_errors_fp(stderr);
                 return;
             }
-            SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+            if (SSL_CTX_set_min_proto_version(ctx, minimumVersion) != 1)
+            {
+                std::cerr << "SSL ctx set min proto version failed" << std::endl;
+                ERR_print_errors_fp(stderr);
+            }
             SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
             SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY | SSL_MODE_RELEASE_BUFFERS |
                 SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
@@ -108,6 +174,24 @@ public:
         }
     }
 
+    // The oldest TLS version this process's TLS servers accept: one context serves them all. TLS1_2_VERSION unless set;
+    // before or after init(), and before the servers start, as each handshake reads it from the context. False when
+    // OpenSSL refuses the version, which leaves the one before. A TLS 1.2 peer can make the server write a warning
+    // alert for each ClientHello it sends after the handshake, which no receive budget counts (review gateway-4-4, H2).
+    static bool setMinimumVersion(int version)
+    {
+        if (version == minimumVersion)
+            return true;
+        if (ctx && SSL_CTX_set_min_proto_version(ctx, version) != 1)
+        {
+            std::cerr << "SSL ctx set min proto version failed" << std::endl;
+            ERR_print_errors_fp(stderr);
+            return false;
+        }
+        minimumVersion = version;
+        return true;
+    }
+
     static void cleanup()
     {
         if (inited)
@@ -134,7 +218,9 @@ public:
             // eof" there: the next connection's "want more data" read as that error, and a
             // healthy upload was closed in the middle.
             ERR_clear_error();
+            socketReadsLeft = kSocketReadsPerReceive;
             int ret = SSL_read(ssl, buf + bytesReceived, len - bytesReceived);
+            socketReadsLeft = -1;
 
             if (ret == 0)
             {
@@ -187,6 +273,35 @@ public:
         }
 
         return bytesReceived;
+    }
+
+    // What this session has read from its socket: its bytes (records whole, their headers, padding and tags
+    // included, and records that gave no application data, such as empty ones and KeyUpdates), its records, and the
+    // KeyUpdate messages among them. websocketConnection charges each read by them.
+    struct ReadCounts
+    {
+        uint64_t bytes = 0;
+        uint64_t records = 0;
+        uint64_t keyUpdates = 0;
+    };
+
+    // Record bytes OpenSSL holds unprocessed, or plaintext it has not handed over: a read gets something without the
+    // socket.
+    bool hasPendingInput() const
+    {
+        return ssl && SSL_has_pending(ssl) == 1;
+    }
+
+    ReadCounts readCounts() const
+    {
+        ReadCounts counts;
+        if (ssl)
+        {
+            counts.bytes = BIO_number_read(SSL_get_rbio(ssl));
+            counts.records = recordsRead;
+            counts.keyUpdates = keyUpdatesRead;
+        }
+        return counts;
     }
 
     int sendMessage(const char* buf, int len)
@@ -269,6 +384,10 @@ public:
             return false;
         }
 
+        SSL_set_msg_callback(ssl, countRead);
+        if (BIO* rbio = SSL_get_rbio(ssl))
+            BIO_set_callback_ex(rbio, limitReads);
+        pointCallbacksHere();
         SSL_set_accept_state(ssl);
 
         for (;;)
@@ -352,10 +471,14 @@ public:
     TLSsession(const TLSsession&) = delete;
     TLSsession& operator=(const TLSsession&) = delete;
 
+    // The callbacks' argument follows the session: it is where countRead counts and limitReads limits.
     TLSsession(TLSsession&& other) noexcept
         : ssl(other.ssl)
+        , recordsRead(other.recordsRead)
+        , keyUpdatesRead(other.keyUpdatesRead)
     {
         other.ssl = nullptr;
+        pointCallbacksHere();
     }
 
     TLSsession& operator=(TLSsession&& other) noexcept
@@ -364,7 +487,10 @@ public:
         {
             close(false);
             ssl = other.ssl;
+            recordsRead = other.recordsRead;
+            keyUpdatesRead = other.keyUpdatesRead;
             other.ssl = nullptr;
+            pointCallbacksHere();
         }
         return *this;
     }
@@ -372,3 +498,4 @@ public:
 
 SSL_CTX* TLSsession::ctx = nullptr;
 bool TLSsession::inited = false;
+int TLSsession::minimumVersion = TLS1_2_VERSION;

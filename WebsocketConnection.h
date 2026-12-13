@@ -14,6 +14,7 @@
 #include <chrono>
 #include <thread>
 #include <memory>
+#include <mutex>
 #include <cctype>
 
 #ifdef Z_SOLO
@@ -32,14 +33,33 @@ static const uint32_t kMaxMessageBytes = 16u * 1024u * 1024u;
 static const size_t kMaxPendingSendBytes = 32u * 1024u * 1024u;
 // HTTP upgrade request cap. A browser handshake is a few hundred bytes.
 static const uint32_t kMaxHandshakeBytes = 16u * 1024u;
+// Reads the upgrade request may take. A client writes it at once, so it comes in one TLS record or two, which a slow
+// link brings in a few TCP segments: at the smallest segment (536 bytes) a request of kMaxHandshakeBytes is 31. Sent a
+// byte at a time instead (a record or a segment each), it took up to kMaxHandshakeBytes reads, each a wait and a read
+// on a handshake thread: about ten times what the TLS handshake costs (review gateway-4-3, L4).
+static const uint32_t kMaxHandshakeReads = 64;
+// TLS records the upgrade request may come in, KeyUpdates and empty records among them: as many as its reads. A read
+// went through up to four records (TLSsession::kSocketReadsPerReceive), each a KeyUpdate that costs a key derivation
+// and, asked for one back, a write: about 250 of them before the request was refused (review gateway-4-4, M1).
+static const uint32_t kMaxHandshakeRecords = 64;
 // Bytes pulled from the socket on one readable event.
 static const uint32_t kReadChunkBytes = 16u * 1024u;
-// How long one handshake (TLS, the HTTP request, and the reply) may take in all.
+// How long one handshake (TLS, the HTTP request, and the reply) may take in all, unless the owner sets another
+// time (websocketServer::setHandshakeTimeoutMs).
 static const int kHandshakeTimeoutMs = 10000;
-// RFC 6455 section 7.1.1: after sending Close, wait for the peer Close.
+// RFC 6455 section 7.1.1: after sending Close, wait for the peer Close. Also how long a close that does not wait for
+// the peer (websocketConnection::beginDrain) may wait to send what was queued before it.
 static const int kCloseHandshakeTimeoutMs = 5000;
+// What a clean close reads and drops at most before it closes the socket (websocketConnection::close).
+static const size_t kCloseDiscardBytes = 64u * 1024u;
+// What a draining connection may hold unsent (pendingOut, past what the socket took): more, and it ends at once
+// (websocketServer::closeConnection). Not a charge.
+static const size_t kMaxDrainUnsentBytes = 64u * 1024u;
 // Idle time before the server sends a Ping, and the time allowed for a Pong.
 static const int kKeepaliveIntervalMs = 30000;
+// A buffer emptied while it holds more than this goes back to the allocator. One message near the cap (an
+// upload, or a small frame that inflated to it) left its buffers at that size for the connection's life.
+static const size_t kKeepBufferBytes = 64u * 1024u;
 // Not a wire code. Local close finished; the app already requested it, so the
 // server removes the slot without a second FRAME_CLOSE.
 static const int kCloseQuiet = -6;
@@ -76,11 +96,30 @@ static void freeInflateStream(z_stream* stream)
     free(stream);
 }
 
+// Gives an emptied buffer's memory back when it is over kKeepBufferBytes; a smaller one is kept for reuse.
+static void releaseIfLarge(std::vector<char>& buf)
+{
+    if (buf.capacity() > kKeepBufferBytes)
+        std::vector<char>().swap(buf);
+}
+
 static bool isValidUtf8(const char* data, size_t len)
 {
     size_t i = 0;
     while (i < len)
     {
+        // Eight ASCII bytes at a time: the app's text is JSON, nearly all of it ASCII. A byte at a time, a 2.4 KB
+        // batch of requests cost about 6 us more than the same bytes sent as binary (-O2, hardening 4d).
+        if (len - i >= 8)
+        {
+            uint64_t eight;
+            memcpy(&eight, data + i, sizeof(eight));
+            if ((eight & 0x8080808080808080ull) == 0)
+            {
+                i += 8;
+                continue;
+            }
+        }
         unsigned char c = (unsigned char)data[i];
         size_t need = 0;
         if (c <= 0x7F)
@@ -306,6 +345,94 @@ static bool parseWindowBits(const std::string& raw, int& bits)
     return true;
 }
 
+// A receive budget (websocketServer::setReceiveBudget, setConnectionReceiveBudget): bytes that the connections
+// drawing on it may read at once (the burst) and then each second (the rate). Every byte read is charged as it is
+// read, frame headers too, with a little for each frame parsed, and a compressed message pays for its inflating
+// beyond that (websocketConnection::kDynamicBlockChargeBytes and the rest). A connection whose budget is used up is
+// left unread until it is back. Several connections can draw on one budget, so an
+// owner can hold all of one user's sockets to one, however many the user opens: a budget of each socket's own came
+// back whole with every new socket. With a rate of 0 it is an allowance that never refills.
+class websocketReceiveBudget
+{
+public:
+    // Values past 2^40 are taken as 2^40, which keeps the refill inside 64 bits.
+    websocketReceiveBudget(uint64_t burstBytes, uint64_t bytesPerSecond)
+        : burst((int64_t)std::min(burstBytes, kMost))
+        , rate((int64_t)std::min(bytesPerSecond, kMost))
+        , credit((int64_t)std::min(burstBytes, kMost))
+        , stamp(std::chrono::steady_clock::now())
+    {
+    }
+
+    websocketReceiveBudget(const websocketReceiveBudget&) = delete;
+    websocketReceiveBudget& operator=(const websocketReceiveBudget&) = delete;
+
+    // Takes a message's bytes. True when that used the credit up: the connection then waits until left().
+    bool spend(size_t bytes)
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        refillLocked(std::chrono::steady_clock::now());
+        const uint64_t taken = std::min((uint64_t)bytes, kMost);
+        credit -= (int64_t)taken;
+        spentBytes += taken;
+        return credit < 0;
+    }
+
+    // Everything spent from this budget so far.
+    uint64_t spent()
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        return spentBytes;
+    }
+
+    // The credit as of now: below zero while the budget is used up.
+    int64_t available(std::chrono::steady_clock::time_point now)
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        refillLocked(now);
+        return credit;
+    }
+
+    bool left(std::chrono::steady_clock::time_point now)
+    {
+        return available(now) >= 0;
+    }
+
+    // The whole burst is back: the budget is as good as a new one, so an owner that keeps budgets past their
+    // connections can let this one go.
+    bool full(std::chrono::steady_clock::time_point now)
+    {
+        return available(now) >= burst;
+    }
+
+private:
+    static constexpr uint64_t kMost = 1ull << 40;
+    std::mutex mutex;
+    const int64_t burst;
+    const int64_t rate;
+    int64_t credit;
+    uint64_t spentBytes = 0;
+    // Thousandths of a byte earned and not yet added: frequent calls at a low rate refilled nothing.
+    int64_t carry = 0;
+    std::chrono::steady_clock::time_point stamp;
+
+    void refillLocked(std::chrono::steady_clock::time_point now)
+    {
+        int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - stamp).count();
+        if (ms <= 0)
+            return;
+        stamp += std::chrono::milliseconds(ms);
+        // An hour refills any budget this library is given; the cap keeps the product inside 64 bits.
+        if (ms > 3600000)
+            ms = 3600000;
+        const int64_t earned = rate * ms + carry;
+        carry = earned % 1000;
+        credit = std::min(burst, credit + earned / 1000);
+        if (credit == burst)
+            carry = 0;
+    }
+};
+
 class websocketConnection
 {
     class socket s;
@@ -323,6 +450,19 @@ class websocketConnection
     frameType assembleType = FRAME_TEXT;
     bool assembleCompressed = false;
     std::vector<char> assembleBuf;
+    // The message being assembled: its frames' bytes as read (headers and payload), charged as they were read, and
+    // what inflating it has cost beyond them and what of that is charged so far (inflateMessage).
+    size_t messageWireBytes = 0;
+    size_t messageExtraDue = 0;
+    size_t messageExtraCharged = 0;
+    // Where inflating the message stopped: input taken, output made.
+    size_t inflateTaken = 0;
+    size_t inflateMade = 0;
+    // Bytes read and frames parsed in this pump, charged as one before it returns (the budget's lock once a pump,
+    // not once a frame).
+    size_t unchargedBytes = 0;
+    // The TLS session's counts of what it read from the socket when the last read was charged (readCharge).
+    TLSsession::ReadCounts tlsReadSeen;
 
     bool enableDeflate = false;
     bool compressorStream = true;
@@ -334,7 +474,16 @@ class websocketConnection
     static constexpr uint32_t minBufferSizeForCompression = 256;
     std::unique_ptr<z_stream, void(*)(z_stream*)> compressor{nullptr, freeDeflateStream};
     std::unique_ptr<z_stream, void(*)(z_stream*)> deCompressor{nullptr, freeInflateStream};
-    static constexpr int compressionLevel = Z_BEST_COMPRESSION;
+    // Level 3 (round 6g). The stream is kept between messages, so each message is matched against the window of the
+    // ones before it: at level 9, whose match search follows chains up to 4,096 long, a 419-byte list page took
+    // 110-237 us after 32 to 320 others on one connection, against 5.5-8.4 us at level 3, for one byte more.
+    static constexpr int compressionLevel = 3;
+
+public:
+    // The level each message is deflated at (round 6g). Code that depends on that can test for this name.
+    static constexpr int kDeflateLevel = compressionLevel;
+
+private:
     std::vector<char> compressionBuf;
     std::vector<char> deCompressionBuf;
 
@@ -347,17 +496,59 @@ class websocketConnection
     // Atomic: the receive thread reads it while the owner raises it, for example
     // once a connection has authenticated.
     std::atomic<uint32_t> maxMessageBytes{kMaxMessageBytes};
+    // Caps on one text and on one binary message, after inflation; 0 leaves maxMessageBytes alone. The server
+    // sets them for every connection (websocketServer::setMaxMessageBytesByType).
+    std::atomic<uint32_t> maxTextBytes{0};
+    std::atomic<uint32_t> maxBinaryBytes{0};
 
     bool closeFrameSent = false;
     bool localClose = false;
     bool sawPeerClose = false;
+    // The read side ended: end of stream or a read error. Nothing more can arrive, a Close
+    // reply or the rest of a frame included.
+    bool readEnded = false;
     std::chrono::steady_clock::time_point closeDeadline{};
     std::chrono::steady_clock::time_point lastActivity = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point pingSent{};
     bool awaitingPong = false;
+    // The latest Ping's payload, when it came while earlier bytes were still unsent. Its Pong goes once they
+    // are out (RFC 6455 section 5.5.3 lets one Pong answer only the latest Ping), so a peer that sends Pings
+    // and never reads holds one Pong here instead of a queue that grows with every Ping.
+    bool pongWaiting = false;
+    std::vector<char> pongPayload;
+    // The server stopped reading this connection until the app catches up (websocketServer::setMaxUndelivered),
+    // or until its receive credit is back.
+    bool readPaused = false;
+    // While paused, this connection's place in its budget's line (websocketServer::parkLocked): a turn is given to
+    // the lowest first. 0 while it is in no line. Under the server's connectionsMutex.
+    uint64_t parkTicket = 0;
+    // Its line gave it a turn that it has not taken yet; it keeps its place meanwhile. Under connectionsMutex.
+    bool lineTurn = false;
+    // This side ends the connection without waiting for the peer (websocketServer::closeConnection with clean
+    // false): nothing more is read, and it has left its receive budget. sendsQueued: the frames the app queued for it
+    // before the close have reached it, so it ends once they are out.
+    bool draining = false;
+    bool sendsQueued = false;
+    // The receive budget came from the owner (websocketServer::setConnectionReceiveBudget), not from the server's
+    // startup setting: a drain counts against it (websocketServer::beginDrainLocked).
+    bool budgetFromOwner = false;
+    // A draining connection's unsent bytes at the timer pass before: one that has not sent any since ends
+    // (drainStalled). SIZE_MAX while none was seen.
+    size_t drainUnsentSeen = SIZE_MAX;
+
+    // When the unfinished message's first bytes came; zero while none is unfinished (setArrival).
+    std::chrono::steady_clock::time_point messageSince{};
+    // Off unless the owner sets them (websocketServer::setMessageArrival).
+    int arrivalGraceMs = 0;
+    uint32_t minArrivalBytesPerSec = 0;
+    // The budget this connection's messages draw on (websocketReceiveBudget); none when null. Set on the handshake
+    // thread before the connection is published, then read and replaced only on the receive thread.
+    std::shared_ptr<websocketReceiveBudget> receiveBudget;
 
     const static std::string magicString;
 
+    // Drops the parsed prefix once all of it is parsed, or once it is at least half the buffer. Erasing it
+    // after every frame moved the rest of the buffer once per frame.
     void compactRead()
     {
         if (readPos == 0)
@@ -366,10 +557,26 @@ class websocketConnection
         {
             readBuf.clear();
             readPos = 0;
+            releaseIfLarge(readBuf);
             return;
         }
+        if (readPos * 2 < readBuf.size())
+            return;
         readBuf.erase(readBuf.begin(), readBuf.begin() + readPos);
         readPos = 0;
+        // A large frame was parsed and a few bytes of the next one follow it: they move to a buffer of their size.
+        if (readBuf.capacity() > kKeepBufferBytes && readBuf.size() <= kKeepBufferBytes)
+            std::vector<char>(readBuf.begin(), readBuf.end()).swap(readBuf);
+    }
+
+    // parseOne's answer while the buffer holds no whole frame: notes when the unfinished message began.
+    int incomplete()
+    {
+        if (!assembling && buffered() == 0)
+            messageSince = {};
+        else if (messageSince == std::chrono::steady_clock::time_point{})
+            messageSince = std::chrono::steady_clock::now();
+        return 0;
     }
 
     size_t buffered() const
@@ -395,17 +602,56 @@ class websocketConnection
     {
         if (!s.isValid())
             return socket::kPeerClosed;
-        if (readBuf.size() > maxMessageBytes + 14)
-            return fail(kCloseTooBig, useTLS);
 
-        std::vector<char> chunk(kReadChunkBytes);
-        int n = recvSome(chunk.data(), (int)chunk.size(), useTLS);
+        // Reads into the buffer's tail, without a chunk allocated for every read.
+        const size_t had = readBuf.size();
+        readBuf.resize(had + kReadChunkBytes);
+        int n = recvSome(readBuf.data() + had, (int)kReadChunkBytes, useTLS);
+        readBuf.resize(had + (n > 0 ? (size_t)n : 0));
         if (n == socket::kWouldBlock || n == 0)
             return 0;
         if (n < 0)
+        {
+            readEnded = true;
             return n;
-        readBuf.insert(readBuf.end(), chunk.begin(), chunk.begin() + n);
+        }
+        // Bytes of a frame still arriving show the peer is alive. Only whole frames counted: a large message on a
+        // slow uplink outlasted the keepalive interval, and its Pong could only come after it.
+        lastActivity = std::chrono::steady_clock::now();
+        awaitingPong = false;
         return n;
+    }
+
+    // What a read that gave n bytes costs the receive budget (review gateway-4-3, H1): the bytes the socket gave it,
+    // and at least kReadChargeBytes, a turn's own cost. A plain read that took nothing costs nothing (a socket the
+    // wait reports readable has bytes or its end); a TLS read is charged even then, as one can wait to send what
+    // OpenSSL owes the peer, such as the KeyUpdate it asked for, and be a turn each time the socket is readable. With
+    // TLS the bytes are the session's: whole records, their headers, padding and tags, and records with nothing for
+    // the reader, such as empty ones; each record that began in the read costs at least kReadChargeBytes too, and
+    // each KeyUpdate kKeyUpdateChargeBytes more. They are never fewer than the bytes the reads return: charging a
+    // read's plaintext as well charged a record that came in two reads twice, once as the part the first read took
+    // and once as what the second returned.
+    size_t readCharge(int n, bool useTLS)
+    {
+        size_t took = n > 0 ? (size_t)n : 0;
+        size_t least = kReadChargeBytes;
+        size_t keyUpdates = 0;
+        if (useTLS)
+        {
+            const TLSsession::ReadCounts now = tlsSession.readCounts();
+            // Counts below the ones seen belong to another session (none moves under a connection today): its whole
+            // count is charged, where the difference wrapped and took 2^40 from a budget (review gateway-4-4, n1).
+            if (now.bytes < tlsReadSeen.bytes || now.records < tlsReadSeen.records ||
+                now.keyUpdates < tlsReadSeen.keyUpdates)
+                tlsReadSeen = TLSsession::ReadCounts{};
+            took = (size_t)(now.bytes - tlsReadSeen.bytes);
+            least = kReadChargeBytes * std::max<size_t>((size_t)(now.records - tlsReadSeen.records), 1);
+            keyUpdates = (size_t)(now.keyUpdates - tlsReadSeen.keyUpdates);
+            tlsReadSeen = now;
+        }
+        else if (took == 0)
+            return 0;
+        return std::max(took, least) + keyUpdates * kKeyUpdateChargeBytes;
     }
 
     void writeFrame(std::vector<char>& out, bool fin, bool rsv1, uint8_t opcode, const char* data, size_t len)
@@ -459,6 +705,14 @@ class websocketConnection
         }
         pendingOut.clear();
         pendingOutHead = 0;
+        releaseIfLarge(pendingOut);
+        // The waiting Pong goes once everything before it is out. Nothing goes after a Close frame.
+        if (pongWaiting && !closeFrameSent)
+        {
+            pongWaiting = false;
+            writeFrame(pendingOut, true, false, FRAME_PONG, pongPayload.data(), pongPayload.size());
+            return flushPendingSend(useTLS);
+        }
         return 0;
     }
 
@@ -491,11 +745,112 @@ class websocketConnection
         return buffered() >= n;
     }
 
-    // inflateMessage's answer for a message that inflates past maxMessageBytes.
-    static constexpr int kInflateTooBig = -2;
-
-    int inflateMessage(size_t plainStart, std::vector<char>& dest)
+    // The cap on one whole message of this type: maxMessageBytes, or the type's cap when that is lower.
+    uint32_t messageCap(frameType type) const
     {
+        const uint32_t all = maxMessageBytes.load();
+        const uint32_t typed = type == FRAME_TEXT ? maxTextBytes.load() : type == FRAME_BINARY ? maxBinaryBytes.load() : 0;
+        return typed != 0 && typed < all ? typed : all;
+    }
+
+    // The cap on the bytes of the message being assembled: compressed, the message cap (inflating is held to the
+    // type's cap); uncompressed, its type's cap.
+    uint32_t assembleCap() const
+    {
+        return assembleCompressed ? maxMessageBytes.load() : messageCap(assembleType);
+    }
+
+    // inflateMessage's answers for a message it refuses: one that inflates past its cap (messageCap), one that takes
+    // far more input than it gives output, and one whose charge passes its cap and an eighth (below).
+    static constexpr int kInflateTooBig = -2;
+    static constexpr int kInflateLopsided = -3;
+    static constexpr int kInflateCostly = -4;
+    // inflateMessage gives zlib a message this many bytes at a time, one TLS record's worth, and has it stop at every
+    // block's end (Z_BLOCK): the charge and the rules below run at each stop.
+    static constexpr size_t kInflateSliceBytes = 16u * 1024u;
+    // A message whose input so far passes twice its output plus this, or a sixteenth of the connection's cap if that
+    // is less, is refused. Deflate encoders never send that: incompressible data comes out of them about 0.03% larger
+    // than it went in, anything else smaller. A stream of blocks that make no output had zlib walk the whole message,
+    // up to the 16 MB cap, for nothing. Under the 64 KB cap a socket has before its session, a sixteenth (4 KB) is
+    // what lets the rule work at all there.
+    static constexpr size_t kInflateSlackBytes = 64u * 1024u;
+
+    // The block that starts bitPos bits into a deflate stream: what reading its header costs the receive budget.
+    // Its first three bits are BFINAL and BTYPE. A header past the end is the next message's first, charged with it;
+    // one that starts in the last bits and ends in the next message pays what a dynamic block pays, its kind being
+    // in bits not here yet (review gateway-4-3, n1).
+    static size_t blockChargeAt(const unsigned char* bytes, size_t size, size_t bitPos)
+    {
+        if (bitPos >= size * 8)
+            return 0;
+        if (bitPos + 3 > size * 8)
+            return kDynamicBlockChargeBytes;
+        const unsigned type = (((unsigned)bytes[(bitPos + 1) >> 3] >> ((bitPos + 1) & 7)) & 1u) |
+                              ((((unsigned)bytes[(bitPos + 2) >> 3] >> ((bitPos + 2) & 7)) & 1u) << 1);
+        if (type == 0)
+            return kStoredBlockChargeBytes;
+        if (type == 1)
+            return kFixedBlockChargeBytes;
+        if (type == 2)
+            return kDynamicBlockChargeBytes;
+        return 0; // not a block type: zlib refuses it
+    }
+
+    // A compressed message pays the larger of the input inflating has taken and the output it has made, and its
+    // blocks' charges on top: a block's tables cost the same whatever it makes, so the output it makes does not pay for
+    // them (review gateway-4-3, M2). Its frames were charged as they were read, so only what goes past them is charged,
+    // as it comes: a slice's worth at a time, and the rest when inflating ends (settleInflating). Then the rules: past
+    // its cap and an eighth in all, or past twice its output plus the slack in input, the message is refused.
+    int chargeInflating(size_t taken, size_t output, size_t blockCharges, size_t slack, size_t chargeCap)
+    {
+        const size_t due = std::max(taken, output) + blockCharges;
+        inflateTaken = taken;
+        inflateMade = output;
+        if (due > messageWireBytes && due - messageWireBytes > messageExtraDue)
+        {
+            messageExtraDue = due - messageWireBytes;
+            if (messageExtraDue - messageExtraCharged >= kInflateSliceBytes)
+                settleInflating();
+        }
+        if (std::max(due, messageWireBytes) > chargeCap)
+        {
+            std::cerr << "inflating cost " << due << " bytes of charge for " << output << std::endl;
+            return kInflateCostly;
+        }
+        if (taken > 2 * output + slack)
+        {
+            std::cerr << "inflating took " << taken << " bytes for " << output << std::endl;
+            return kInflateLopsided;
+        }
+        return 0;
+    }
+
+    // Charges what inflating has cost past the message's bytes and is not charged yet.
+    void settleInflating()
+    {
+        if (messageExtraDue > messageExtraCharged)
+        {
+            spendReceiveCredit(messageExtraDue - messageExtraCharged);
+            messageExtraCharged = messageExtraDue;
+        }
+    }
+
+    // produced: the bytes inflating made, kept or not. However it ends, what it cost is charged and the test record
+    // says where it stopped.
+    int inflateMessage(size_t plainStart, std::vector<char>& dest, size_t& produced)
+    {
+        inflateTaken = 0;
+        inflateMade = 0;
+        const int result = inflateSlices(plainStart, dest, produced);
+        settleInflating();
+        lastInflateInputBytes.store(inflateTaken, std::memory_order_relaxed);
+        lastInflateOutputBytes.store(inflateMade, std::memory_order_relaxed);
+        return result;
+    }
+
+    int inflateSlices(size_t plainStart, std::vector<char>& dest, size_t& produced)
+    {
+        produced = 0;
         if (!deCompressor)
         {
             std::cerr << "decompressor not inited" << std::endl;
@@ -510,29 +865,58 @@ class websocketConnection
         // inflate about a thousand times over (16 MB to 16 GB), and the size was only
         // checked once all of it had been inflated. One byte past the cap is enough to
         // know the message is too big.
-        const size_t inflatedCap = (size_t)maxMessageBytes.load() + 1;
+        const size_t inflatedCap = (size_t)messageCap(assembleType) + 1;
+        const size_t cap = maxMessageBytes.load();
+        const size_t slack = std::min(kInflateSlackBytes, cap / 16);
+        const size_t chargeCap = cap + cap / 8;
 
         // reasonable starting decompression buf size
         deCompressionBuf.resize(std::min(inflatedCap, (dest.size() - plainStart) * 3 + 1024));
         uint32_t decompressedSize = 0;
-        deCompressor->next_in = (unsigned char*)dest.data() + plainStart;
-        deCompressor->avail_in = (uInt)(dest.size() - plainStart);
+        // The message's bytes, then the tail, kInflateSliceBytes at a time.
+        const size_t total = dest.size() - plainStart;
+        const size_t messageBytes = total - appendix.size();
+        const unsigned char* start = (const unsigned char*)dest.data() + plainStart;
+        size_t blockCharges = blockChargeAt(start, total, 0);
+        size_t fed = std::min(kInflateSliceBytes, total);
+        deCompressor->next_in = (unsigned char*)start;
+        deCompressor->avail_in = (uInt)fed;
         deCompressor->next_out = (unsigned char*)deCompressionBuf.data();
         deCompressor->avail_out = (uInt)deCompressionBuf.size();
 
         while (true)
         {
             uInt before = deCompressor->avail_out;
-            int res = inflate(deCompressor.get(), Z_SYNC_FLUSH);
+            int res = inflate(deCompressor.get(), Z_BLOCK);
             decompressedSize += before - deCompressor->avail_out;
-            if (res == Z_BUF_ERROR && deCompressor->avail_in == 0 && deCompressor->avail_out > 0)
+            produced = decompressedSize;
+            const size_t consumed = (size_t)(deCompressor->next_in - start);
+            if (res != Z_OK && res != Z_BUF_ERROR && res != Z_STREAM_END)
             {
-                // Every input byte is used and nothing more came out: the message ended at the
-                // sync flush. This is the call after the output filled exactly; growing the
-                // buffer again here never ended.
+                // What the call took and made before it failed is charged too (review gateway-4-3, L1).
+                chargeInflating(std::min(consumed, messageBytes), decompressedSize, blockCharges, slack, chargeCap);
+                std::cerr << "Error while running zlib decompression: " << res << std::endl;
+                return -1;
+            }
+            // At a block's end (and not the last block's) the next block is charged before zlib reads it. The bits
+            // zlib holds unused (data_type's low six) are where it starts.
+            const int at = deCompressor->data_type;
+            if (res == Z_OK && (at & 128) && !(at & 64))
+                blockCharges += blockChargeAt(start, total, consumed * 8 - (size_t)(at & 63));
+            const int refused =
+                chargeInflating(std::min(consumed, messageBytes), decompressedSize, blockCharges, slack, chargeCap);
+            if (refused != 0)
+                return refused;
+            if (res == Z_STREAM_END)
+            {
+                if (deCompressor->avail_in != 0 || fed < total)
+                {
+                    std::cerr << "deflate data after the last block" << std::endl;
+                    return -1;
+                }
                 break;
             }
-            if (res == Z_BUF_ERROR || (res == Z_OK && deCompressor->avail_out == 0))
+            if (deCompressor->avail_out == 0)
             {
                 if (deCompressionBuf.size() >= inflatedCap)
                 {
@@ -544,17 +928,26 @@ class websocketConnection
                 deCompressionBuf.resize(std::min(inflatedCap, deCompressionBuf.size() * 2));
                 deCompressor->next_out = (Bytef*)deCompressionBuf.data() + oldSize;
                 deCompressor->avail_out = (uInt)(deCompressionBuf.size() - oldSize);
+                continue;
             }
-            else if ((res == Z_OK || res == Z_STREAM_END) && deCompressor->avail_in == 0)
+            if (deCompressor->avail_in == 0)
             {
-                // status code okay and all input bytes consumed
+                if (fed < total)
+                {
+                    const size_t next = std::min(kInflateSliceBytes, total - fed);
+                    deCompressor->avail_in = (uInt)next;
+                    fed += next;
+                    continue;
+                }
+                // Every input byte is used and there is room left: the message ended at the sync flush. (After
+                // the output filled exactly, this is the call that found nothing more.)
                 break;
             }
-            else
-            {
-                std::cerr << "Error while running zlib decompression: " << res << std::endl;
-                return -1;
-            }
+            // Stopped at a block's end with input and room left.
+            if (res == Z_OK)
+                continue;
+            std::cerr << "Error while running zlib decompression: no progress" << std::endl;
+            return -1;
         }
 
         // on success copy the decompressed data to the output message
@@ -574,24 +967,34 @@ class websocketConnection
 
     int finishDataMessage(websocketMessage& m, bool useTLS)
     {
+        // Kept or refused, the message was charged as it was read (pump, parseOne), and inflating it charged what
+        // that cost beyond its bytes (inflateMessage): a refusal here has nothing left to charge. A message also costs
+        // the same whatever its size, to finish and hand over (review gateway-4-3, M1).
+        unchargedBytes += kMessageChargeBytes;
+        size_t produced = 0;
         if (assembleCompressed)
         {
-            const int inflated = inflateMessage(0, assembleBuf);
-            if (inflated == kInflateTooBig)
-                return fail(kCloseTooBig, useTLS);
+            const int inflated = inflateMessage(0, assembleBuf, produced);
+            releaseIfLarge(deCompressionBuf);
             if (inflated != 0)
-                return fail(kCloseProtocol, useTLS);
+            {
+                const bool tooBig =
+                    inflated == kInflateTooBig || inflated == kInflateLopsided || inflated == kInflateCostly;
+                return fail(tooBig ? kCloseTooBig : kCloseProtocol, useTLS);
+            }
         }
         if (assembleType == FRAME_TEXT && !isValidUtf8(assembleBuf.data(), assembleBuf.size()))
             return fail(kCloseBadPayload, useTLS);
-        if (assembleBuf.size() > maxMessageBytes)
+        if (assembleBuf.size() > messageCap(assembleType))
             return fail(kCloseTooBig, useTLS);
 
         m.type = assembleType;
         m.buf.swap(assembleBuf);
         assembleBuf.clear();
+        releaseIfLarge(assembleBuf);
         assembling = false;
         assembleCompressed = false;
+        messageSince = {};
         return (int)m.buf.size() > 0 ? (int)m.buf.size() : 1;
     }
 
@@ -604,7 +1007,7 @@ class websocketConnection
         {
             compactRead();
             if (!need(sizeof(websocketHeader)))
-                return 0;
+                return incomplete();
 
             uint32_t off = (uint32_t)readPos;
             websocketHeader h = {};
@@ -630,7 +1033,7 @@ class websocketConnection
             if (payloadLen == 126)
             {
                 if (!need(sizeof(websocketHeader) + sizeof(uint16_t)))
-                    return 0;
+                    return incomplete();
                 uint16_t extended = 0;
                 derefRawData(getRawData<uint16_t>(readBuf, off), extended);
                 payloadLen = swapEndianness(extended);
@@ -642,7 +1045,7 @@ class websocketConnection
             else if (payloadLen == 127)
             {
                 if (!need(sizeof(websocketHeader) + sizeof(uint64_t)))
-                    return 0;
+                    return incomplete();
                 uint64_t extended = 0;
                 derefRawData(getRawData<uint64_t>(readBuf, off), extended);
                 payloadLen = swapEndianness(extended);
@@ -660,12 +1063,22 @@ class websocketConnection
                 return fail(kCloseProtocol, useTLS);
             if (payloadLen > maxMessageBytes)
                 return fail(kCloseTooBig, useTLS);
+            // An uncompressed data frame over its message type's cap fails before it is buffered whole.
+            const bool continuation = opcode == FRAME_CONTINUATION;
+            if (!control && !(continuation ? assembleCompressed : rsv1) &&
+                payloadLen > messageCap(continuation ? assembleType : (frameType)opcode))
+                return fail(kCloseTooBig, useTLS);
+            // So does a continuation whose length takes its message past the cap. Checked only once the frame was
+            // whole, a peer held the message so far and nearly a whole continuation, about twice the cap, for as long
+            // as the arrival rule let it trickle in (hardening 4, 4-L1).
+            if (continuation && assembling && assembleBuf.size() + payloadLen > assembleCap())
+                return fail(kCloseTooBig, useTLS);
 
             size_t total = header + 4 + (size_t)payloadLen;
             if (total < header)
                 return fail(kCloseTooBig, useTLS);
             if (!need(total))
-                return 0;
+                return incomplete();
 
             uint8_t mask[4];
             for (int i = 0; i < 4; ++i)
@@ -684,6 +1097,10 @@ class websocketConnection
                     decoded[(size_t)i] = (char)(encoded[i] ^ mask[i % 4]);
             }
             readPos = off;
+            // Now, so a large frame's bytes do not wait in the buffer for the next read, which may never come.
+            compactRead();
+            // Its bytes were charged as they were read; parsing it costs a little more, whatever its size.
+            unchargedBytes += kFrameChargeBytes;
 
             lastActivity = std::chrono::steady_clock::now();
 
@@ -691,6 +1108,17 @@ class websocketConnection
                 return handleClosePayloadWas(decoded, useTLS);
             if (opcode == FRAME_PING)
             {
+                // Answering it costs more than parsing it, whether its Pong goes now or waits for earlier bytes.
+                unchargedBytes += kPingChargeBytes;
+                // Nothing goes after this side's Close frame.
+                if (closeFrameSent)
+                    continue;
+                if (hasPendingSend())
+                {
+                    pongPayload.swap(decoded);
+                    pongWaiting = true;
+                    continue;
+                }
                 websocketMessage pong;
                 pong.type = FRAME_PONG;
                 pong.wantCompression = false;
@@ -705,6 +1133,9 @@ class websocketConnection
                 awaitingPong = false;
                 continue;
             }
+            // This side asked to close: data the peer still sends is dropped while its Close reply is awaited.
+            if (localClose)
+                continue;
 
             bool first = !assembling;
             if (rsv1 && (!enableDeflate || !first || control))
@@ -720,6 +1151,9 @@ class websocketConnection
                 assembleType = (frameType)opcode;
                 assembleCompressed = rsv1;
                 assembleBuf.clear();
+                messageWireBytes = 0;
+                messageExtraDue = 0;
+                messageExtraCharged = 0;
             }
             else
             {
@@ -729,9 +1163,10 @@ class websocketConnection
                     return fail(kCloseProtocol, useTLS);
             }
 
-            if (assembleBuf.size() + decoded.size() > maxMessageBytes)
+            if (assembleBuf.size() + decoded.size() > assembleCap())
                 return fail(kCloseTooBig, useTLS);
             assembleBuf.insert(assembleBuf.end(), decoded.begin(), decoded.end());
+            messageWireBytes += total;
 
             if (fin)
                 return finishDataMessage(m, useTLS);
@@ -841,12 +1276,21 @@ class websocketConnection
 
     bool readHandshake(bool useTLS, std::chrono::steady_clock::time_point deadline)
     {
+        // Each read is searched from where the last search stopped, less the three bytes a split "\r\n\r\n" can leave
+        // behind it. Copying and searching the whole request after every read took a request sent a byte at a time
+        // (up to kMaxHandshakeBytes reads) about 130 MB of copying (review gateway-4-3, L4). A request that has not
+        // ended after kMaxHandshakeReads reads, or with TLS kMaxHandshakeRecords records, is refused like one past
+        // kMaxHandshakeBytes.
+        static const char kEnd[] = "\r\n\r\n";
+        size_t searched = 0;
+        uint32_t reads = 0;
+        const uint64_t recordsBefore = useTLS ? tlsSession.readCounts().records : 0;
         while (true)
         {
-            std::string soFar(readBuf.begin(), readBuf.end());
-            size_t end = soFar.find("\r\n\r\n");
-            if (end != std::string::npos)
+            const size_t from = searched > 3 ? searched - 3 : 0;
+            if (std::search(readBuf.begin() + (std::ptrdiff_t)from, readBuf.end(), kEnd, kEnd + 4) != readBuf.end())
                 return true;
+            searched = readBuf.size();
 
             auto now = std::chrono::steady_clock::now();
             if (now >= deadline)
@@ -855,8 +1299,10 @@ class websocketConnection
             int ready = s.waitReadable(waitMs);
             if (ready <= 0)
                 return false;
-            if (readBuf.size() >= kMaxHandshakeBytes)
+            if (readBuf.size() >= kMaxHandshakeBytes || reads == kMaxHandshakeReads ||
+                (useTLS && tlsSession.readCounts().records - recordsBefore >= kMaxHandshakeRecords))
                 return false;
+            reads += 1;
             int n = pullBytes(useTLS);
             if (n < 0)
                 return false;
@@ -905,6 +1351,9 @@ class websocketConnection
         return false;
     }
 
+    // The decompressor. The compressor is made by makeCompressor() for the first message that is compressed:
+    // at MAX_MEM_LEVEL it takes about 400 KB, which every connection paid from its handshake, also one that
+    // never sends a message large enough to compress.
     bool initDeflate()
     {
         if (std::string(zlibVersion()) != std::string(ZLIB_VERSION))
@@ -912,41 +1361,73 @@ class websocketConnection
             std::cerr << "Zlib version mismatch" << std::endl;
             return false;
         }
+        // zlib's raw deflate has no 256-byte window (deflateInit2 refuses 8). Refused here as it was when the
+        // handshake made the compressor.
+        if (compressorBits == 8)
+            return false;
 
-        z_stream* comp = (z_stream*)malloc(sizeof(z_stream));
         z_stream* decomp = (z_stream*)malloc(sizeof(z_stream));
-        if (!comp || !decomp)
+        if (!decomp)
+            return false;
+        memset(decomp, 0, sizeof(z_stream));
+
+        int res = inflateInit2(decomp, -deCompressorBits);
+        if (res != Z_OK)
         {
-            free(comp);
+            std::cerr << "error while initing zlib decompressor: " << res << std::endl;
             free(decomp);
             return false;
         }
+        deCompressor.reset(decomp);
+        return true;
+    }
+
+    // False when it cannot be made: the message then goes uncompressed, which permessage-deflate allows.
+    bool makeCompressor()
+    {
+        if (compressor)
+            return true;
+        z_stream* comp = (z_stream*)malloc(sizeof(z_stream));
+        if (!comp)
+            return false;
         memset(comp, 0, sizeof(z_stream));
-        memset(decomp, 0, sizeof(z_stream));
 
         int res = deflateInit2(comp, compressionLevel, Z_DEFLATED, -compressorBits, MAX_MEM_LEVEL, Z_DEFAULT_STRATEGY);
         if (res != Z_OK)
         {
             std::cerr << "error while initing zlib compressor: " << res << std::endl;
             free(comp);
-            free(decomp);
-            return false;
-        }
-        res = inflateInit2(decomp, -deCompressorBits);
-        if (res != Z_OK)
-        {
-            std::cerr << "error while initing zlib decompressor: " << res << std::endl;
-            deflateEnd(comp);
-            free(comp);
-            free(decomp);
             return false;
         }
         compressor.reset(comp);
-        deCompressor.reset(decomp);
         return true;
     }
 
 public:
+    // What reading costs the receive budget beyond the bytes read. Each byte read is charged as it is read, frame
+    // headers included, wherever its message ends, and each read at least kReadChargeBytes, with TLS each record it
+    // began too, and each KeyUpdate it took kKeyUpdateChargeBytes more (readCharge); each frame parsed costs
+    // kFrameChargeBytes more, each data message kMessageChargeBytes more again, and each Ping kPingChargeBytes for its
+    // answer. A compressed message pays its inflating too: the larger of its input and its output, plus a charge for
+    // each deflate block by kind, less the bytes already charged. Sized from what each costs the receive thread
+    // against an upload of incompressible data (results/hardening-4/gateway, rounds 6c and 6d), so that no shape of
+    // reads, records, frames or blocks costs more than three times as much per byte charged.
+    static constexpr size_t kReadChargeBytes = 1024;
+    static constexpr size_t kKeyUpdateChargeBytes = 8192;
+    static constexpr size_t kMessageChargeBytes = 512;
+    static constexpr size_t kFrameChargeBytes = 32;
+    // Browsers never send a Ping (the WebSocket API has no way to). A Pong written at once is a TLS record and a
+    // write on the receive thread, so the answer is charged for that every time, though most wait and go together.
+    static constexpr size_t kPingChargeBytes = 512;
+    static constexpr size_t kStoredBlockChargeBytes = 16;
+    static constexpr size_t kFixedBlockChargeBytes = 32;
+    static constexpr size_t kDynamicBlockChargeBytes = 1024;
+
+    // The last message inflated in this process: the input inflating took (the tail not counted) and the output it
+    // made, kept or refused. For tests.
+    static inline std::atomic<uint64_t> lastInflateInputBytes{0};
+    static inline std::atomic<uint64_t> lastInflateOutputBytes{0};
+
     websocketConnection(class socket&& ss)
     {
         s = std::move(ss);
@@ -967,6 +1448,13 @@ public:
         , assembleType(other.assembleType)
         , assembleCompressed(other.assembleCompressed)
         , assembleBuf(std::move(other.assembleBuf))
+        , messageWireBytes(other.messageWireBytes)
+        , messageExtraDue(other.messageExtraDue)
+        , messageExtraCharged(other.messageExtraCharged)
+        , inflateTaken(other.inflateTaken)
+        , inflateMade(other.inflateMade)
+        , unchargedBytes(other.unchargedBytes)
+        , tlsReadSeen(other.tlsReadSeen)
         , enableDeflate(other.enableDeflate)
         , compressorStream(other.compressorStream)
         , deCompressorStream(other.deCompressorStream)
@@ -982,13 +1470,29 @@ public:
         , subprotocols(std::move(other.subprotocols))
         , maxFramePayload(other.maxFramePayload)
         , maxMessageBytes(other.maxMessageBytes.load())
+        , maxTextBytes(other.maxTextBytes.load())
+        , maxBinaryBytes(other.maxBinaryBytes.load())
         , closeFrameSent(other.closeFrameSent)
         , localClose(other.localClose)
         , sawPeerClose(other.sawPeerClose)
+        , readEnded(other.readEnded)
         , closeDeadline(other.closeDeadline)
         , lastActivity(other.lastActivity)
         , pingSent(other.pingSent)
         , awaitingPong(other.awaitingPong)
+        , pongWaiting(other.pongWaiting)
+        , pongPayload(std::move(other.pongPayload))
+        , readPaused(other.readPaused)
+        , parkTicket(other.parkTicket)
+        , lineTurn(other.lineTurn)
+        , draining(other.draining)
+        , sendsQueued(other.sendsQueued)
+        , budgetFromOwner(other.budgetFromOwner)
+        , drainUnsentSeen(other.drainUnsentSeen)
+        , messageSince(other.messageSince)
+        , arrivalGraceMs(other.arrivalGraceMs)
+        , minArrivalBytesPerSec(other.minArrivalBytesPerSec)
+        , receiveBudget(std::move(other.receiveBudget))
     {
         other.readPos = 0;
         other.pendingOutHead = 0;
@@ -1014,6 +1518,13 @@ public:
             assembleType = other.assembleType;
             assembleCompressed = other.assembleCompressed;
             assembleBuf = std::move(other.assembleBuf);
+            messageWireBytes = other.messageWireBytes;
+            messageExtraDue = other.messageExtraDue;
+            messageExtraCharged = other.messageExtraCharged;
+            inflateTaken = other.inflateTaken;
+            inflateMade = other.inflateMade;
+            unchargedBytes = other.unchargedBytes;
+            tlsReadSeen = other.tlsReadSeen;
             enableDeflate = other.enableDeflate;
             compressorStream = other.compressorStream;
             deCompressorStream = other.deCompressorStream;
@@ -1029,13 +1540,29 @@ public:
             subprotocols = std::move(other.subprotocols);
             maxFramePayload = other.maxFramePayload;
             maxMessageBytes.store(other.maxMessageBytes.load());
+            maxTextBytes.store(other.maxTextBytes.load());
+            maxBinaryBytes.store(other.maxBinaryBytes.load());
             closeFrameSent = other.closeFrameSent;
             localClose = other.localClose;
             sawPeerClose = other.sawPeerClose;
+            readEnded = other.readEnded;
             closeDeadline = other.closeDeadline;
             lastActivity = other.lastActivity;
             pingSent = other.pingSent;
             awaitingPong = other.awaitingPong;
+            pongWaiting = other.pongWaiting;
+            pongPayload = std::move(other.pongPayload);
+            readPaused = other.readPaused;
+            parkTicket = other.parkTicket;
+            lineTurn = other.lineTurn;
+            draining = other.draining;
+            sendsQueued = other.sendsQueued;
+            budgetFromOwner = other.budgetFromOwner;
+            drainUnsentSeen = other.drainUnsentSeen;
+            messageSince = other.messageSince;
+            arrivalGraceMs = other.arrivalGraceMs;
+            minArrivalBytesPerSec = other.minArrivalBytesPerSec;
+            receiveBudget = std::move(other.receiveBudget);
             other.readPos = 0;
             other.pendingOutHead = 0;
             other.enableDeflate = false;
@@ -1053,28 +1580,72 @@ public:
             maxMessageBytes.store(messageBytes);
     }
 
+    // See maxTextBytes.
+    void setTypeLimits(uint32_t textBytes, uint32_t binaryBytes)
+    {
+        maxTextBytes.store(textBytes);
+        maxBinaryBytes.store(binaryBytes);
+    }
+
     void setSubprotocols(std::vector<std::string> protocols)
     {
         subprotocols = std::move(protocols);
     }
 
-    // Read the socket once when readSocket is set, then parse.
+    // Parses one message from the buffer. Only when the buffer does not hold a whole one and readSocket is
+    // set, reads the socket once and parses again: reading first grew the buffer by a chunk for every
+    // message a fast peer sent.
     // >0 application message, 0 need more, <0 connection finished.
     int pump(websocketMessage& m, bool useTLS, bool readSocket)
+    {
+        const int result = pumpOnce(m, useTLS, readSocket);
+        if (unchargedBytes != 0)
+        {
+            spendReceiveCredit(unchargedBytes);
+            unchargedBytes = 0;
+        }
+        return result;
+    }
+
+    int pumpOnce(websocketMessage& m, bool useTLS, bool readSocket)
     {
         if (!s.isValid())
             return localClose ? kCloseQuiet : socket::kPeerClosed;
         if (sawPeerClose)
             return localClose ? kCloseQuiet : -3;
 
-        if (readSocket)
-        {
-            int n = pullBytes(useTLS);
-            if (n < 0 && buffered() < 2)
-                return n;
-        }
-
         int parsed = parseOne(m, useTLS);
+        // A socket at end of stream stays readable, so every pass below has to end the
+        // connection once nothing more can come, or the receive loop spins on it.
+        if (parsed == 0 && readSocket)
+        {
+            // parseOne refuses a frame over the cap from its header, so an unparsed rest never passes this.
+            // Kept as the buffer's own bound: past it, the connection ends.
+            if (buffered() > maxMessageBytes + 14)
+            {
+                readEnded = true;
+                return fail(kCloseTooBig, useTLS);
+            }
+            int n = pullBytes(useTLS);
+            // Charged as read, whatever becomes of them: a message refused part-way, closed for arriving too slowly,
+            // dropped by the peer or never finished cost its reading as much as one taken; and so is a read that
+            // returned nothing, part of a record or a record with nothing in it (readCharge). (The handshake's own
+            // reads are not: its request is no frame, and a large one would have used up a small budget before
+            // the first frame, such as a data socket's allowance before its session.)
+            unchargedBytes += readCharge(n, useTLS);
+            // A close this side started is one the app already knows about.
+            if (n < 0 && buffered() < 2)
+                return localClose ? kCloseQuiet : n;
+            parsed = parseOne(m, useTLS);
+        }
+        // A frame still incomplete when the read side ended never will be: the peer is gone.
+        if (parsed == 0 && readEnded)
+            return localClose ? kCloseQuiet : -3;
+        // Nothing more is read after a frame failed the connection (RFC 6455 section 7.1.7). The failed frame
+        // stays in the buffer, and parsing it again on every later turn failed again while the close waited for
+        // a reply: with the socket readable at end of stream, that spun the receive thread until the timeout.
+        if (parsed < 0)
+            readEnded = true;
         return parsed;
     }
 
@@ -1088,7 +1659,8 @@ public:
         bool compressed = false;
         bool control = m.type == FRAME_CLOSE || m.type == FRAME_PING || m.type == FRAME_PONG;
 
-        if (!control && enableDeflate && buf && bufSize >= minBufferSizeForCompression && m.wantCompression && compressor)
+        if (!control && enableDeflate && buf && bufSize >= minBufferSizeForCompression && m.wantCompression &&
+            makeCompressor())
         {
             if (!compressPayload(buf, bufSize, buf, bufSize))
                 return fail(kCloseProtocol, useTLS);
@@ -1097,7 +1669,8 @@ public:
 
         if (control && bufSize > 125)
             return fail(kCloseProtocol, useTLS);
-        if (!control && pendingOut.size() - pendingOutHead + bufSize > kMaxPendingSendBytes)
+        // Pings and Pongs count too; only the Close frame that fail() sends may pass the cap.
+        if (m.type != FRAME_CLOSE && pendingOut.size() - pendingOutHead + bufSize > kMaxPendingSendBytes)
         {
             std::cerr << "Websocket peer is not reading: over " << kMaxPendingSendBytes << " bytes unsent" << std::endl;
             return fail(kClosePolicy, useTLS);
@@ -1128,6 +1701,8 @@ public:
             if (control)
                 break;
         }
+        // The frames hold a copy now.
+        releaseIfLarge(compressionBuf);
         return flushPendingSend(useTLS);
     }
 
@@ -1148,7 +1723,9 @@ public:
 
     int serviceKeepalive(bool useTLS, std::chrono::steady_clock::time_point now, int intervalMs)
     {
-        if (intervalMs <= 0 || !s.isValid() || localClose || closeFrameSent)
+        // A paused connection's Pong is not read until it resumes: the peer showed it was alive by filling the
+        // queue, and resumeReading() counts as activity.
+        if (intervalMs <= 0 || !s.isValid() || localClose || closeFrameSent || readPaused)
             return 0;
         if (awaitingPong)
         {
@@ -1171,20 +1748,112 @@ public:
         return 0;
     }
 
+    // Fails the connection when its unfinished message arrives slower than the minimum (setArrival). Nothing more
+    // is read then, so the partial message's buffers go at once.
+    int serviceArrival(bool useTLS, std::chrono::steady_clock::time_point now)
+    {
+        if (minArrivalBytesPerSec == 0 || readPaused || localClose || closeFrameSent || !s.isValid() ||
+            messageSince == std::chrono::steady_clock::time_point{})
+            return 0;
+        const int64_t lateMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - messageSince).count() - arrivalGraceMs;
+        if (lateMs <= 0)
+            return 0;
+        const uint64_t due = (uint64_t)lateMs * minArrivalBytesPerSec / 1000;
+        if (assembleBuf.size() + buffered() >= due)
+            return 0;
+        std::cerr << "Websocket message arrives under " << minArrivalBytesPerSec << " bytes a second" << std::endl;
+        std::vector<char>().swap(readBuf);
+        readPos = 0;
+        std::vector<char>().swap(assembleBuf);
+        assembling = false;
+        messageSince = {};
+        readEnded = true;
+        return fail(kClosePolicy, useTLS);
+    }
+
+    // Startup setting (websocketServer::setMessageArrival); a rate of 0 turns the check off (the default).
+    void setArrival(int graceMs, uint32_t bytesPerSec)
+    {
+        arrivalGraceMs = graceMs;
+        minArrivalBytesPerSec = bytesPerSec;
+    }
+
+    // A budget of this connection's own (websocketReceiveBudget); a burst of 0 means none.
+    void setReceiveBudget(uint64_t burst, uint64_t perSecond)
+    {
+        budgetFromOwner = false;
+        if (burst == 0)
+            receiveBudget.reset();
+        else
+            receiveBudget = std::make_shared<websocketReceiveBudget>(burst, perSecond);
+    }
+
+    // A budget other connections may draw on too, from the owner; null means none.
+    void setSharedReceiveBudget(std::shared_ptr<websocketReceiveBudget> budget)
+    {
+        budgetFromOwner = budget != nullptr;
+        receiveBudget = std::move(budget);
+    }
+
+    // Whether the receive budget came from the owner (setSharedReceiveBudget).
+    bool hasOwnerBudget() const
+    {
+        return budgetFromOwner;
+    }
+
+    // Takes a message's bytes from the receive budget. True when that used it up: the server then pauses the
+    // connection until receiveCreditLeft().
+    bool spendReceiveCredit(size_t bytes)
+    {
+        return receiveBudget && receiveBudget->spend(bytes);
+    }
+
+    // True when the receive budget is used up now that the message pump just handed over is paid for: its bytes were
+    // charged as they were read and its inflating as it went, so nothing is left to charge here. The server then
+    // pauses the connection until receiveCreditLeft().
+    bool spendMessageCredit(const websocketMessage&)
+    {
+        return receiveBudget && !receiveBudget->left(std::chrono::steady_clock::now());
+    }
+
+    bool receiveCreditLeft(std::chrono::steady_clock::time_point now)
+    {
+        return !receiveBudget || receiveBudget->left(now);
+    }
+
+    bool isMessageUnfinished() const
+    {
+        return messageSince != std::chrono::steady_clock::time_point{};
+    }
+
+    // Bytes the connection's buffers hold allocated, used or not.
+    size_t heldBufferBytes() const
+    {
+        return readBuf.capacity() + pendingOut.capacity() + assembleBuf.capacity() + compressionBuf.capacity() +
+               deCompressionBuf.capacity();
+    }
+
+    // A draining connection waits for nothing from its peer, so its deadline holds whatever the peer sent.
     bool closeTimedOut(std::chrono::steady_clock::time_point now) const
     {
-        return localClose && !sawPeerClose && now >= closeDeadline;
+        return localClose && (draining || !sawPeerClose) && now >= closeDeadline;
     }
 
     // Sends a normal close and keeps the socket until the peer replies or the timeout.
     // Returns kCloseQuiet when the caller should drop the socket immediately.
     int beginLocalClose(bool useTLS, bool clean)
     {
+        // A peer whose read side ended cannot answer a Close, so the socket goes now instead of
+        // at the deadline. One that only half-closed can still read: the Close frame and what is
+        // queued get one try first, without waiting.
         if (localClose)
-            return sawPeerClose ? kCloseQuiet : 0;
+            return (sawPeerClose || readEnded) ? kCloseQuiet : 0;
         localClose = true;
         closeDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kCloseHandshakeTimeoutMs);
-        if (!clean)
+        if (clean && readEnded)
+            sendCloseFrame(kCloseNormal, useTLS);
+        if (!clean || readEnded)
         {
             closeFrameSent = true;
             return kCloseQuiet;
@@ -1211,18 +1880,209 @@ public:
 
     void noteWriteInterest(EventWait& waitSet, uint32_t id, bool wantWrite)
     {
-        waitSet.modify(id, true, wantWrite);
+        waitSet.modify(id, !readPaused, wantWrite);
     }
 
-    bool handshake(bool useTLS, bool allowDeflate = true)
+    // Stops and restarts read interest while the app is behind on this connection's messages.
+    void pauseReading(EventWait& waitSet, uint32_t id)
+    {
+        readPaused = true;
+        waitSet.modify(id, false, hasPendingSend());
+    }
+
+    void resumeReading(EventWait& waitSet, uint32_t id)
+    {
+        readPaused = false;
+        lastActivity = std::chrono::steady_clock::now();
+        awaitingPong = false;
+        // The peer could not send while the connection was paused: an unfinished message's time starts again.
+        if (messageSince != std::chrono::steady_clock::time_point{})
+            messageSince = lastActivity;
+        waitSet.modify(id, true, hasPendingSend());
+    }
+
+    bool isReadPaused() const
+    {
+        return readPaused;
+    }
+
+    // The budget this connection's messages draw on, null when none: the server keeps a line of paused connections
+    // per budget.
+    const std::shared_ptr<websocketReceiveBudget>& sharedReceiveBudget() const
+    {
+        return receiveBudget;
+    }
+
+    // This paused connection's place in its budget's line, 0 when it is in none (websocketServer::parkLocked).
+    uint64_t parkedTicket() const
+    {
+        return parkTicket;
+    }
+
+    void setParkedTicket(uint64_t ticket)
+    {
+        parkTicket = ticket;
+    }
+
+    // Its line gave it a turn it has not taken yet (websocketServer::giveLineTurnLocked). Under connectionsMutex.
+    bool holdsLineTurn() const
+    {
+        return lineTurn;
+    }
+
+    void setLineTurn(bool held)
+    {
+        lineTurn = held;
+    }
+
+    // Reads and drops what the socket holds now, up to kCloseDiscardBytes, waiting for nothing: a connection's socket
+    // is non-blocking from the time it joins the server's wait set, and one that is not is left as it is.
+    void discardUnreadInput()
+    {
+        if (!s.isValid() || !s.isNonBlocking())
+            return;
+        char sink[4096];
+        size_t dropped = 0;
+        while (dropped < kCloseDiscardBytes)
+        {
+            const int got = s.receive(sink, (int)sizeof(sink), true);
+            if (got <= 0)
+                return;
+            dropped += (size_t)got;
+        }
+    }
+
+    // Whether a read of this connection would find something now, the end of its stream or an error included: bytes
+    // in the socket (a poll that does not wait), or with TLS bytes or plaintext that OpenSSL holds. Takes nothing.
+    bool inputWaiting(bool useTLS)
+    {
+        return (useTLS && tlsSession.hasPendingInput()) || (s.isValid() && s.receivedAnyBytes());
+    }
+
+    // websocketServer::closeConnection(c, false): the connection ends without waiting for the peer. It is read no
+    // more (a hang-up alone is reported, and ends it at once), it leaves its receive budget, so it is in no line and
+    // charges nothing, and the app gets nothing more from it. What the app queued for it before the close still goes
+    // out (noteSendsQueued, drained()); then close(useTLS, true) ends the stream with a Close frame, the TLS
+    // close_notify and a FIN. closeDeadline bounds the wait for a peer that does not read.
+    //
+    // Nothing is read from it again, so what it held for reading goes at once: the read buffer, the message being
+    // assembled and the inflater (review gateway-5b, M1).
+    void beginDrain(EventWait& waitSet, uint32_t id)
+    {
+        draining = true;
+        if (!localClose)
+        {
+            localClose = true;
+            closeDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kCloseHandshakeTimeoutMs);
+        }
+        readPaused = true;
+        receiveBudget.reset();
+        budgetFromOwner = false;
+        std::vector<char>().swap(readBuf);
+        readPos = 0;
+        std::vector<char>().swap(assembleBuf);
+        assembling = false;
+        std::vector<char>().swap(deCompressionBuf);
+        deCompressor.reset();
+        drainUnsentSeen = SIZE_MAX;
+        if (s.isValid())
+            waitSet.modify(id, false, hasPendingSend());
+    }
+
+    // Bytes queued for the peer that the socket has not taken.
+    size_t unsentBytes() const
+    {
+        return pendingOut.size() - pendingOutHead;
+    }
+
+    // A draining connection holds more unsent than kMaxDrainUnsentBytes: it ends at once.
+    bool drainOverfull() const
+    {
+        return draining && unsentBytes() > kMaxDrainUnsentBytes;
+    }
+
+    // Once a timer pass, for a draining connection: true when it holds unsent bytes and has sent none since the pass
+    // before (its peer does not read, or reads too little to open its window), or holds too many; it then ends at
+    // once. Under connectionsMutex, while no turn or send holds the connection.
+    bool drainStalled()
+    {
+        const size_t unsent = unsentBytes();
+        if (unsent == 0)
+        {
+            drainUnsentSeen = SIZE_MAX;
+            return false;
+        }
+        const bool stalled = unsent >= drainUnsentSeen;
+        drainUnsentSeen = unsent;
+        return stalled || unsent > kMaxDrainUnsentBytes;
+    }
+
+    bool isDraining() const
+    {
+        return draining;
+    }
+
+    // The send thread reached the close: the frames the app queued before it are written or wait in pendingOut.
+    void noteSendsQueued()
+    {
+        sendsQueued = true;
+    }
+
+    // The send thread is past the close closeConnection(c, false) queued: what the app queues from now on is not
+    // sent, also while the drain waits for a turn or a send to end (review gateway-5b, n1). Under connectionsMutex.
+    bool sendsEnded() const
+    {
+        return sendsQueued;
+    }
+
+    // Draining, and nothing the app queued before the close is left to send: the connection can end.
+    bool drained() const
+    {
+        return draining && sendsQueued && !hasPendingSend();
+    }
+
+    // This side began a close and waits for the peer's Close or its deadline.
+    bool isClosing() const
+    {
+        return localClose;
+    }
+
+    // The wait reported this paused connection, which has no read interest: so a hang-up or an error, and those stay
+    // raised. The peer is gone, and the read side ends here without reading what it left queued. kCloseQuiet when
+    // this side is already closing the connection (the app asked for it and knows), so that close finishes at once:
+    // returning a peer's close there pushed a close to the app and logged a line on every pass, and the close could
+    // not finish with the read side still open, until the close timeout. Otherwise -3, a close by the other side.
+    int endPausedRead()
+    {
+        readEnded = true;
+        return localClose ? kCloseQuiet : -3;
+    }
+
+    // firstByteBy, when set, is when the peer's first byte must have come (websocketServer::setHandshakeFirstByteMs).
+    // A socket that waited for a handshake thread past it and sent nothing ends without waiting. timeoutMs bounds
+    // the whole handshake; 0 or less means kHandshakeTimeoutMs.
+    bool handshake(bool useTLS, bool allowDeflate = true, std::chrono::steady_clock::time_point firstByteBy = {},
+                   int timeoutMs = kHandshakeTimeoutMs)
     {
         useTlsFlag = useTLS;
         // One deadline covers TLS, the HTTP request, and the reply, on a non-blocking socket.
         // Blocking reads let a peer that sent nothing, or one byte at a time, hold one of the
         // server's few handshake threads for as long as it liked.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kHandshakeTimeoutMs);
+        const auto start = std::chrono::steady_clock::now();
+        const auto deadline = start + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : kHandshakeTimeoutMs);
         if (!s.setNonBlocking(true))
             return false;
+        if (firstByteBy != std::chrono::steady_clock::time_point{})
+        {
+            const int waitMs = firstByteBy > start
+                ? (int)std::chrono::duration_cast<std::chrono::milliseconds>(firstByteBy - start).count() + 1
+                : 0;
+            if (s.waitReadable(waitMs) <= 0)
+            {
+                std::cerr << "Websocket handshake: the peer sent nothing in time" << std::endl;
+                return false;
+            }
+        }
         if (useTLS)
         {
             if (!tlsSession.handshake(s, deadline))
@@ -1245,6 +2105,10 @@ public:
         std::string rest = raw.substr(headerEnd + 4);
         readBuf.assign(rest.begin(), rest.end());
         readPos = 0;
+        // Frames that came with the request are read bytes like any (pump). The reads from here on are charged as
+        // the socket gives them (readCharge).
+        spendReceiveCredit(readBuf.size());
+        tlsReadSeen = useTLS ? tlsSession.readCounts() : TLSsession::ReadCounts{};
 
         std::vector<std::string> headerLines;
         splitHeader(head, headerLines);
@@ -1468,6 +2332,11 @@ public:
 
         if (useTLS)
             tlsSession.close(clean);
+
+        // Bytes the peer sent that were never read would turn the close into a reset, which drops what the socket has
+        // not yet sent, the Close frame and close_notify included: a clean close reads them away first, up to 64 KB.
+        if (clean)
+            discardUnreadInput();
 
         compressor.reset();
         deCompressor.reset();
