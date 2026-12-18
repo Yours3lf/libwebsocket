@@ -48,6 +48,8 @@ class websocketServer
     std::mutex sendMessageQueueMutex;
     std::condition_variable sendCv;
     std::queue<std::pair<uint32_t, std::unique_ptr<websocketMessage> > > sendMessageQueue;
+    // What this server's connections read and wrote, its send queue's depth and its handshakes (traffic()).
+    websocketTraffic trafficCounters;
     std::mutex receiveMessageQueueMutex;
     std::queue<std::pair<uint32_t, std::unique_ptr<websocketMessage> > > receiveMessageQueue;
     // Messages received for a connection and not yet taken by the app (popMessageReceived). A connection past
@@ -140,6 +142,7 @@ class websocketServer
     std::unordered_map<std::string, uint32_t> drainsByHost;
     std::unordered_map<uint32_t, drainOwner> drainOwnerOf;
     std::vector<std::string> subprotocols;
+    std::vector<std::string> allowedOrigins;
 
     bool (*acceptConnectionCallback)(uint32_t, const std::string&, void*) = nullptr;
     void* acceptConnectionCallbackDataPtr = nullptr;
@@ -764,6 +767,7 @@ class websocketServer
                 c.setLimits(thisPtr->maxFramePayload, startBytes);
                 c.setTypeLimits(thisPtr->maxTextMessageBytes, thisPtr->maxBinaryMessageBytes);
                 c.setSubprotocols(thisPtr->subprotocols);
+                c.setAllowedOrigins(thisPtr->allowedOrigins);
                 c.setArrival(thisPtr->arrivalGraceMs, thisPtr->minArrivalBytesPerSec);
                 c.setReceiveBudget(thisPtr->receiveBurstBytes, thisPtr->receiveBytesPerSec);
                 if (thisPtr->handshakeFirstByteMs > 0)
@@ -771,7 +775,21 @@ class websocketServer
                 timeoutMs = thisPtr->handshakeTimeoutMs;
             }
 
+            c.setTraffic(&thisPtr->trafficCounters);
+            const auto shakeStart = std::chrono::steady_clock::now();
             const bool shaken = c.handshake(thisPtr->useTLS, thisPtr->permitDeflate, firstByteBy, timeoutMs);
+            if (shaken)
+            {
+                const auto took = std::chrono::steady_clock::now() - shakeStart;
+                const int64_t micros = std::chrono::duration_cast<std::chrono::microseconds>(took).count();
+                const uint64_t us = micros > 0 ? (uint64_t)micros : 0;
+                websocketTraffic& t = thisPtr->trafficCounters;
+                t.handshakesOk.fetch_add(1, std::memory_order_relaxed);
+                t.handshakeMicrosSum.fetch_add(us, std::memory_order_relaxed);
+                t.handshakeMicros[websocketTraffic::handshakeBucket(us)].fetch_add(1, std::memory_order_relaxed);
+            }
+            else
+                thisPtr->trafficCounters.handshakesFailed.fetch_add(1, std::memory_order_relaxed);
             // The slot is given back however the handshake ended. Past this point it is a
             // connection, which maxConnections bounds.
             bool hostReady = false;
@@ -815,10 +833,24 @@ class websocketServer
 
             std::string url = c.getURL();
             uint32_t id = 0;
+            bool room = false;
             {
                 std::lock_guard<std::mutex> guard(thisPtr->connectionsMutex);
-                id = thisPtr->allocConnIdLocked();
-                thisPtr->peerByConn[id] = job.address;
+                // The place is taken before the accept callback runs, counting the handshakes that hold one, so a
+                // connection the callback admits is always kept: the app never tracks one this server then refuses
+                // at maxConnections.
+                room = thisPtr->connections.size() + thisPtr->reservedConnIds.size() < thisPtr->maxConnections;
+                if (room)
+                {
+                    id = thisPtr->allocConnIdLocked();
+                    thisPtr->peerByConn[id] = job.address;
+                }
+            }
+            if (!room)
+            {
+                std::cerr << "Too many connections " << thisPtr->connectionCount() << "/" << thisPtr->maxConnections << std::endl;
+                c.close(thisPtr->useTLS);
+                continue;
             }
 
             if(!thisPtr->acceptConnectionCallback ||
@@ -1253,7 +1285,10 @@ class websocketServer
                         }
 
                         if (!connPtr || !io)
+                        {
+                            thisPtr->trafficCounters.sendsDropped.fetch_add(1, std::memory_order_relaxed);
                             continue;
+                        }
 
                         int ret = 0;
                         {
@@ -1608,6 +1643,12 @@ public:
     // connection holds no read buffers, takes no budget and no line turn, and costs a timer pass a few lookups. Code
     // that depends on that can test for this name.
     static constexpr bool kDrainsBounded = true;
+    // setAllowedOrigins() exists, and the handshake refuses an Origin it does not list before the 101. Code that
+    // depends on that can test for this name.
+    static constexpr bool kChecksOrigin = true;
+    // traffic() exists: bytes in and out, deflate and inflate, the send queue's depth and drops, and the handshakes
+    // and their time. Code that depends on that can test for this name.
+    static constexpr bool kCountsTraffic = true;
     static constexpr uint32_t kMaxDrainsPerOwner = 4;
     // Every turn a budget's line has given, in this process. For tests.
     static inline std::atomic<uint64_t> lineTurnsGiven{0};
@@ -1904,6 +1945,14 @@ public:
         subprotocols = std::move(protocols);
     }
 
+    // The Origin values an upgrade may carry, compared exactly; one without a match gets a 400 before the 101.
+    // Empty (the default) accepts any Origin.
+    void setAllowedOrigins(std::vector<std::string> origins)
+    {
+        std::lock_guard<std::mutex> guard(connectionsMutex);
+        allowedOrigins = std::move(origins);
+    }
+
     void setMessageReceivedHook(void (*fn)(void*), void* data)
     {
         messageReceivedHook = fn;
@@ -1938,7 +1987,16 @@ public:
             return;
         std::lock_guard<std::mutex> guard(sendMessageQueueMutex);
         sendMessageQueue.push(std::move(m));
+        const uint64_t depth = sendMessageQueue.size();
+        trafficCounters.queueDepthSum.fetch_add(depth, std::memory_order_relaxed);
+        trafficCounters.queueDepth[websocketTraffic::queueDepthBucket(depth)].fetch_add(1, std::memory_order_relaxed);
         sendCv.notify_one();
+    }
+
+    // This server's traffic counters, read with relaxed loads.
+    const websocketTraffic& traffic() const
+    {
+        return trafficCounters;
     }
 
     std::pair<uint32_t, std::unique_ptr<websocketMessage> > popMessageReceived()

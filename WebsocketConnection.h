@@ -433,11 +433,68 @@ private:
     }
 };
 
+// One server's traffic since it was made (websocketServer::traffic()), for its owner to read and export. Relaxed
+// atomics, each added to where the bytes move, with no lock or allocation of its own; a reader's snapshot may be a
+// moment old. The receive side's, the send side's and the handshakes' counters sit on cache lines of their own.
+struct websocketTraffic
+{
+    // Handshake time in log2 microseconds: bucket 0 is under 1 us, bucket b is [2^(b-1), 2^b) us, and the last
+    // holds everything slower too.
+    static constexpr uint32_t kHandshakeBuckets = 28;
+    // Send queue depth at each push, log2: bucket b holds depths in [2^b, 2^(b+1)), the last everything deeper.
+    static constexpr uint32_t kQueueDepthBuckets = 16;
+
+    // Bytes read from the sockets after TLS (WebSocket frames, headers included), and the compressed messages'
+    // bytes before and after inflating.
+    alignas(64) std::atomic<uint64_t> bytesIn{0};
+    std::atomic<uint64_t> inflateIn{0};
+    std::atomic<uint64_t> inflateOut{0};
+    // Bytes written to the sockets before TLS, the messages sent compressed before and after deflating, and sends
+    // dropped because their connection was gone: the send thread's.
+    alignas(64) std::atomic<uint64_t> bytesOut{0};
+    std::atomic<uint64_t> deflateIn{0};
+    std::atomic<uint64_t> deflateOut{0};
+    std::atomic<uint64_t> sendsDropped{0};
+    // The send queue's depth at each push: the pushing thread's (the app's forward loop), on lines of their own, so
+    // it and the send thread do not take one line from each other at every message.
+    alignas(64) std::atomic<uint64_t> queueDepthSum{0};
+    std::atomic<uint64_t> queueDepth[kQueueDepthBuckets]{};
+    // Upgrades that finished and that failed, TLS and WebSocket together, and how long the finished ones took.
+    alignas(64) std::atomic<uint64_t> handshakesOk{0};
+    std::atomic<uint64_t> handshakesFailed{0};
+    std::atomic<uint64_t> handshakeMicrosSum{0};
+    std::atomic<uint64_t> handshakeMicros[kHandshakeBuckets]{};
+
+    static uint32_t handshakeBucket(uint64_t micros)
+    {
+        uint32_t bucket = 0;
+        while (micros != 0 && bucket + 1 < kHandshakeBuckets)
+        {
+            micros >>= 1;
+            ++bucket;
+        }
+        return bucket;
+    }
+
+    static uint32_t queueDepthBucket(uint64_t depth)
+    {
+        uint32_t bucket = 0;
+        while (depth > 1 && bucket + 1 < kQueueDepthBuckets)
+        {
+            depth >>= 1;
+            ++bucket;
+        }
+        return bucket;
+    }
+};
+
 class websocketConnection
 {
     class socket s;
     TLSsession tlsSession;
     bool useTlsFlag = false;
+    // The server's traffic counters, or null (a connection made outside a server counts nothing).
+    websocketTraffic* traffic = nullptr;
 
     std::vector<char> readBuf;
     size_t readPos = 0;
@@ -491,6 +548,7 @@ private:
     std::string host;
     std::string origin;
     std::vector<std::string> subprotocols;
+    std::vector<std::string> allowedOrigins;
 
     uint32_t maxFramePayload = kMaxFramePayload;
     // Atomic: the receive thread reads it while the owner raises it, for example
@@ -593,9 +651,10 @@ private:
 
     int sendSome(const char* buf, int len, bool useTLS)
     {
-        if (useTLS)
-            return tlsSession.sendMessage(buf, len);
-        return s.send(buf, len);
+        const int n = useTLS ? tlsSession.sendMessage(buf, len) : s.send(buf, len);
+        if (traffic && n > 0)
+            traffic->bytesOut.fetch_add((uint64_t)n, std::memory_order_relaxed);
+        return n;
     }
 
     int pullBytes(bool useTLS)
@@ -608,6 +667,8 @@ private:
         readBuf.resize(had + kReadChunkBytes);
         int n = recvSome(readBuf.data() + had, (int)kReadChunkBytes, useTLS);
         readBuf.resize(had + (n > 0 ? (size_t)n : 0));
+        if (traffic && n > 0)
+            traffic->bytesIn.fetch_add((uint64_t)n, std::memory_order_relaxed);
         if (n == socket::kWouldBlock || n == 0)
             return 0;
         if (n < 0)
@@ -845,6 +906,11 @@ private:
         settleInflating();
         lastInflateInputBytes.store(inflateTaken, std::memory_order_relaxed);
         lastInflateOutputBytes.store(inflateMade, std::memory_order_relaxed);
+        if (traffic)
+        {
+            traffic->inflateIn.fetch_add(inflateTaken, std::memory_order_relaxed);
+            traffic->inflateOut.fetch_add(inflateMade, std::memory_order_relaxed);
+        }
         return result;
     }
 
@@ -1239,6 +1305,11 @@ private:
 
         out = compressionBuf.data();
         outLen = produced;
+        if (traffic)
+        {
+            traffic->deflateIn.fetch_add(inLen, std::memory_order_relaxed);
+            traffic->deflateOut.fetch_add(produced, std::memory_order_relaxed);
+        }
         return true;
     }
 
@@ -1440,6 +1511,7 @@ public:
         : s(std::move(other.s))
         , tlsSession(std::move(other.tlsSession))
         , useTlsFlag(other.useTlsFlag)
+        , traffic(other.traffic)
         , readBuf(std::move(other.readBuf))
         , readPos(other.readPos)
         , pendingOut(std::move(other.pendingOut))
@@ -1468,6 +1540,7 @@ public:
         , host(std::move(other.host))
         , origin(std::move(other.origin))
         , subprotocols(std::move(other.subprotocols))
+        , allowedOrigins(std::move(other.allowedOrigins))
         , maxFramePayload(other.maxFramePayload)
         , maxMessageBytes(other.maxMessageBytes.load())
         , maxTextBytes(other.maxTextBytes.load())
@@ -1510,6 +1583,7 @@ public:
             s = std::move(other.s);
             tlsSession = std::move(other.tlsSession);
             useTlsFlag = other.useTlsFlag;
+            traffic = other.traffic;
             readBuf = std::move(other.readBuf);
             readPos = other.readPos;
             pendingOut = std::move(other.pendingOut);
@@ -1538,6 +1612,7 @@ public:
             host = std::move(other.host);
             origin = std::move(other.origin);
             subprotocols = std::move(other.subprotocols);
+            allowedOrigins = std::move(other.allowedOrigins);
             maxFramePayload = other.maxFramePayload;
             maxMessageBytes.store(other.maxMessageBytes.load());
             maxTextBytes.store(other.maxTextBytes.load());
@@ -1591,6 +1666,21 @@ public:
     {
         subprotocols = std::move(protocols);
     }
+
+    // An empty list accepts any Origin; otherwise the upgrade needs an Origin equal to one entry.
+    void setAllowedOrigins(std::vector<std::string> origins)
+    {
+        allowedOrigins = std::move(origins);
+    }
+
+    // Where this connection counts its bytes (websocketServer::traffic()); null counts nothing.
+    void setTraffic(websocketTraffic* counters)
+    {
+        traffic = counters;
+    }
+
+    // Upgrades refused for their Origin, in this process.
+    static inline std::atomic<uint64_t> originsRefused{0};
 
     // Parses one message from the buffer. Only when the buffer does not hold a whole one and readSocket is
     // set, reads the socket once and parses again: reading first grew the buffer by a chunk for every
@@ -2192,6 +2282,15 @@ public:
         if (keyOk != 1 || keyLen != 16)
         {
             std::cerr << "Couldn't find WS key, abort handshake" << std::endl;
+            sendHttp400(useTLS);
+            return false;
+        }
+
+        if (!allowedOrigins.empty() &&
+            std::find(allowedOrigins.begin(), allowedOrigins.end(), origin) == allowedOrigins.end())
+        {
+            originsRefused.fetch_add(1);
+            std::cerr << "Websocket origin rejected" << std::endl;
             sendHttp400(useTLS);
             return false;
         }
